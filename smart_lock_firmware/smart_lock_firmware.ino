@@ -2,6 +2,8 @@
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <Ascon128.h>       // 📦 Install "Ascon" by Rhys Weatherley via Library Manager
+#include <mbedtls/base64.h> // Built-in ESP32 library
 
 // --- WIFI & MQTT CONFIG ---
 const char* WIFI_SSID = "CORTADO";
@@ -12,6 +14,10 @@ const int MQTT_PORT = 8883;
 const char* MQTT_USER = "espuser";
 const char* MQTT_PASS = "esppass";
 const char* MQTT_TOPIC = "access_control/decision";
+
+// --- 🔐 SECURITY KEY (MUST MATCH PYTHON EXACTLY) ---
+// Key: 000102030405060708090A0B0C0D0E0F
+const uint8_t ASCON_KEY[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F};
 
 // CA certificate
 const char* ca_cert = R"EOF(
@@ -36,7 +42,7 @@ gNr+nB/Ttw31D/3aW8/GoDmOIf46
 -----END CERTIFICATE-----
 )EOF";
 
-// --- PINS (Kept your corrected wiring 27=Red, 26=Green) ---
+// --- PINS (Using the corrected wiring from previous steps) ---
 const byte PIN_RGB_R  = 26; 
 const byte PIN_RGB_G  = 27; 
 const byte PIN_RGB_B  = 14;
@@ -58,37 +64,93 @@ void setRGB(bool r, bool g, bool b) {
 #define GREEN setRGB(0, 1, 0)
 #define RED   setRGB(1, 0, 0)
 
+// --- 🔐 ASCON DECRYPTION HELPER ---
+String decryptASCON(String encryptedBase64) {
+  // 1. Decode Base64 to binary
+  size_t outputLength;
+  unsigned char decodedData[256]; // Buffer for raw binary
+  
+  // Use ESP32 built-in Base64 decoder
+  int ret = mbedtls_base64_decode(decodedData, 256, &outputLength, 
+                        (const unsigned char*)encryptedBase64.c_str(), encryptedBase64.length());
+
+  if (ret != 0 || outputLength < 16) {
+    Serial.println("❌ Base64 Decode Failed or too short");
+    return ""; 
+  }
+
+  // 2. Extract Nonce (First 16 bytes)
+  uint8_t nonce[16];
+  memcpy(nonce, decodedData, 16);
+
+  // 3. Extract Ciphertext (The rest)
+  uint8_t ciphertext[200];
+  size_t cipherLen = outputLength - 16;
+  memcpy(ciphertext, decodedData + 16, cipherLen);
+
+  // 4. Decrypt using Ascon128
+  Ascon128 cipher;
+  cipher.setKey(ASCON_KEY, 16);
+  cipher.setIV(nonce, 16);
+  
+  // Ascon decrypts into a buffer
+  uint8_t plaintext[200];
+  cipher.decrypt(plaintext, ciphertext, cipherLen);
+
+  // 5. Create String (ASCON tag is 16 bytes at end, we remove it to get text)
+  // Ensure we don't read past buffer
+  if (cipherLen < 16) return "";
+  plaintext[cipherLen - 16] = '\0'; 
+  
+  return String((char*)plaintext);
+}
+
 // --- MQTT CALLBACK ---
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
-    String message;
-    for (unsigned int i = 0; i < length; i++) message += (char)payload[i];
+    String encryptedMessage;
+    for (unsigned int i = 0; i < length; i++) encryptedMessage += (char)payload[i];
 
+    // Debug: Show encrypted data (Proof of security)
+    Serial.print("🔒 Cipher: ");
+    Serial.println(encryptedMessage.substring(0, 20) + "..."); 
+
+    // 1. DECRYPT
+    String jsonString = decryptASCON(encryptedMessage);
+    
+    if (jsonString == "") {
+      // Serial.println("❌ Decryption Error"); // Optional
+      return;
+    }
+    
+    // Debug: Show decrypted JSON
+    // Serial.println("🔓 Plain: " + jsonString); 
+
+    // 2. PARSE JSON
     StaticJsonDocument<256> doc;
-    if (deserializeJson(doc, message) != DeserializationError::Ok) return;
+    if (deserializeJson(doc, jsonString) != DeserializationError::Ok) return;
 
     const char* decision = doc["decision"];
 
-    // 1. ACCESS GRANTED -> Green
+    // 3. EXECUTE LOGIC (Event-Driven)
+    
+    // ACCESS GRANTED -> Green
     if (strcmp(decision, "GRANTED") == 0) {
-        // Only change if not already Green
         if (systemState != 1) {
             Serial.println("STATUS: ACCESS GRANTED (Green)");
             GREEN;
             systemState = 1;
         }
     }
-    // 2. ACCESS DENIED -> Red
+    // ACCESS DENIED -> Red
     else if (strcmp(decision, "DENIED") == 0) {
-        // Only change if not already Red
         if (systemState != 2) {
             Serial.println("STATUS: ACCESS DENIED (Red)");
             RED;
             systemState = 2;
         }
     }
-    // 3. NO ONE -> Blue
+    // NO ONE -> Blue
     else if (strcmp(decision, "NO_ONE") == 0) {
-        // Only change if not already Blue
         if (systemState != 0) {
             Serial.println("STATUS: IDLE (Blue)");
             BLUE;
@@ -140,7 +202,4 @@ void setup() {
 void loop() {
   if (!client.connected()) reconnectMQTT();
   client.loop();
-
-  // 🛑 NO TIMER HERE!
-  // The LED will stay the color it is until Python sends a new command.
 }
